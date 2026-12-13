@@ -17,7 +17,7 @@
 //! assert!(!evaluated);
 //! ```
 
-use chrono::{Local, SecondsFormat, Utc};
+use jiff::{tz::TimeZone, Timestamp};
 use std::collections::BTreeMap;
 use std::fmt::{self, Debug, Display};
 use std::sync::Arc;
@@ -512,7 +512,7 @@ pub mod preprocessors {
 
 /// Built-in postprocessor helpers.
 pub mod postprocessors {
-    use super::{format_timestamp, Postprocessor, PostprocessorOptions};
+    use super::{format_timestamp, Postprocessor, PostprocessorOptions, TimeZone, Timestamp};
     use std::sync::Arc;
 
     #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -551,7 +551,7 @@ pub mod postprocessors {
         Arc::new(move |postprocessor_options: PostprocessorOptions| {
             format!(
                 "[{}] {}",
-                format_timestamp(options.format),
+                format_timestamp(options.format, Timestamp::now(), TimeZone::system),
                 postprocessor_options.message
             )
         })
@@ -1006,14 +1006,27 @@ fn level_from_owned_spec(
     }
 }
 
-fn format_timestamp(format: postprocessors::TimestampFormat) -> String {
+fn format_timestamp(
+    format: postprocessors::TimestampFormat,
+    timestamp: Timestamp,
+    local_time_zone: impl FnOnce() -> TimeZone,
+) -> String {
+    use postprocessors::TimestampFormat;
+
     match format {
-        postprocessors::TimestampFormat::Iso => {
-            Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+        TimestampFormat::Iso => format!("{timestamp:.3}"),
+        TimestampFormat::Locale => timestamp
+            .to_zoned(local_time_zone())
+            .strftime("%a %b %e %T %Y")
+            .to_string(),
+        TimestampFormat::Time => timestamp
+            .to_zoned(local_time_zone())
+            .strftime("%T")
+            .to_string(),
+        TimestampFormat::Millis => {
+            // Round down to preserve Unix milliseconds before the epoch.
+            timestamp.as_nanosecond().div_euclid(1_000_000).to_string()
         }
-        postprocessors::TimestampFormat::Locale => Local::now().format("%c").to_string(),
-        postprocessors::TimestampFormat::Time => Local::now().format("%T").to_string(),
-        postprocessors::TimestampFormat::Millis => Utc::now().timestamp_millis().to_string(),
     }
 }
 
@@ -1039,5 +1052,43 @@ fn default_sink(level: Level, message: String) {
     match level {
         Level::FATAL | Level::ERROR | Level::WARN => eprintln!("{message}"),
         _ => println!("{message}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_timestamp, postprocessors::TimestampFormat, TimeZone, Timestamp};
+    use jiff::tz::Offset;
+
+    #[test]
+    fn timestamp_formats_preserve_existing_output() {
+        let timestamp = "2000-01-01T22:04:05.006789999Z".parse().unwrap();
+        let local_time_zone = || {
+            Offset::from_seconds(5 * 3600 + 30 * 60)
+                .unwrap()
+                .to_time_zone()
+        };
+
+        for (format, expected) in [
+            (TimestampFormat::Iso, "2000-01-01T22:04:05.006Z"),
+            (TimestampFormat::Locale, "Sun Jan  2 03:34:05 2000"),
+            (TimestampFormat::Time, "03:34:05"),
+            (TimestampFormat::Millis, "946764245006"),
+        ] {
+            assert_eq!(
+                format_timestamp(format, timestamp, local_time_zone),
+                expected,
+                "{format:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn timestamp_millis_rounds_down_before_unix_epoch() {
+        let timestamp = Timestamp::new(0, -1).unwrap();
+        assert_eq!(
+            format_timestamp(TimestampFormat::Millis, timestamp, || TimeZone::UTC),
+            "-1"
+        );
     }
 }
